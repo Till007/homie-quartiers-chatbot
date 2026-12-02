@@ -35,7 +35,8 @@ from langdetect import LangDetectException, detect
 from pydantic import BaseModel
 from rank_bm25 import BM25Okapi
 
-load_dotenv()
+SERVER_DIR = Path(__file__).resolve().parent
+load_dotenv(SERVER_DIR.parent / ".env")
 
 # =====================================================================
 # 1. KONFIGURATION (aus .env)
@@ -43,16 +44,37 @@ load_dotenv()
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 GROQ_STT_MODEL = os.getenv("GROQ_STT_MODEL", "whisper-large-v3-turbo").strip()
-GROQ_CHAT_MODEL = os.getenv("GROQ_CHAT_MODEL", "llama-3.3-70b-versatile").strip()
+GROQ_CHAT_MODEL = os.getenv("GROQ_CHAT_MODEL", "openai/gpt-oss-120b").strip()
 GROQ_FALLBACK_MODELS = [
     GROQ_CHAT_MODEL,
-    "llama-3.1-8b-instant",
     "openai/gpt-oss-120b",
     "openai/gpt-oss-20b",
 ]
+# Nur für lokale Tests mit einem Groq-Ersatz ändern.
+GROQ_BASE_URL = os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1").strip().rstrip("/")
+# gpt-oss verbraucht auch für das interne Nachdenken Tokens. Ohne Reserve bleiben kurze
+# Antworten (z. B. die Übersetzung der Suchanfrage) leer.
+REASONING_TOKEN_RESERVE = 1024
+# Zeitbudgets: Zusammen müssen sie unter dem Client-Timeout (60 s) bleiben.
+GROQ_STT_BUDGET_S = 15.0
+GROQ_TRANSLATE_BUDGET_S = 8.0
+GROQ_CHAT_BUDGET_S = 20.0
+EDGE_TTS_BUDGET_S = 12.0
 
-ROBOT_API_KEY = os.getenv("ROBOT_API_KEY", "homie-lokal-2026").strip()
-BUNDLE_PATH = Path(os.getenv("KNOWLEDGE_BUNDLE_PATH", "server_runtime/knowledge_bundle.json"))
+# Absichtlich ohne Standardwert: Ein im Repo stehender Schlüssel wäre kein Schutz.
+ROBOT_API_KEY = os.getenv("ROBOT_API_KEY", "").strip()
+
+
+def _resolve_bundle_path() -> Path:
+    """Findet das Wissenspaket unabhängig vom Startordner (relative Pfade ab Projektordner)."""
+    configured = os.getenv("KNOWLEDGE_BUNDLE_PATH", "").strip()
+    if not configured:
+        return SERVER_DIR / "knowledge_bundle.json"
+    path = Path(configured)
+    return path if path.is_absolute() else SERVER_DIR.parent / path
+
+
+BUNDLE_PATH = _resolve_bundle_path()
 SCORE_THRESHOLD = float(os.getenv("SCORE_THRESHOLD", "0.32"))
 
 ENABLE_QR_URL = os.getenv("ENABLE_QR_URL", "false").strip().lower() == "true"
@@ -297,73 +319,127 @@ class OfflineHybridStore:
 # 4. GROQ API HELPER (STT & CHAT MIT AUTOMATISCHEM MODEL-FALLBACK)
 # =====================================================================
 
+# TLS-Zertifikate nur einmal laden. Das dauert unter Windows etwa 1 s und würde sonst bei
+# jeder Groq-Anfrage anfallen und dabei den Server blockieren.
+_SSL_CONTEXT = httpx.create_ssl_context()
+
+
+def _groq_key_configured() -> bool:
+    return bool(GROQ_API_KEY and GROQ_API_KEY != "gsk_hier_deinen_key_einfuegen")
+
+
 async def _groq_post(
-    client: httpx.AsyncClient, path: str, **kwargs: Any
+    client: httpx.AsyncClient, path: str, max_attempts: int = 3, **kwargs: Any
 ) -> httpx.Response:
-    if not GROQ_API_KEY or GROQ_API_KEY == "gsk_hier_deinen_key_einfuegen":
+    """Sendet eine Anfrage an Groq. Bei 429 wird höchstens max_attempts-mal angefragt."""
+    if not _groq_key_configured():
         raise HTTPException(status_code=500, detail="GROQ_API_KEY ist in .env nicht korrekt gesetzt.")
 
-    url = f"https://api.groq.com/openai/v1/{path.lstrip('/')}"
+    url = f"{GROQ_BASE_URL}/{path.lstrip('/')}"
     headers = kwargs.pop("headers", {})
     headers["Authorization"] = f"Bearer {GROQ_API_KEY}"
 
-    for attempt in range(3):
+    for attempt in range(max_attempts):
         resp = await client.post(url, headers=headers, **kwargs)
-        if resp.status_code == 429:
-            await asyncio.sleep(1.5 * (attempt + 1))
-            continue
-        return resp
-    raise HTTPException(status_code=429, detail="Groq API Rate-Limit erreicht. Bitte kurz warten.")
+        if resp.status_code != 429 or attempt == max_attempts - 1:
+            return resp
+        await asyncio.sleep(1.5 * (attempt + 1))
+    raise RuntimeError("max_attempts muss mindestens 1 sein.")
 
 
 async def groq_transcribe(audio_bytes: bytes, filename: str) -> Tuple[str, str]:
-    async with httpx.AsyncClient(timeout=35.0) as client:
-        resp = await _groq_post(
-            client,
-            "audio/transcriptions",
-            files={"file": (filename, audio_bytes, "audio/wav")},
-            data={"model": GROQ_STT_MODEL, "response_format": "verbose_json"},
-        )
-        if resp.status_code >= 400:
-            raise HTTPException(status_code=502, detail=f"Groq STT Fehler ({resp.status_code}): {resp.text[:250]}")
-        data = resp.json()
-        text = (data.get("text") or "").strip()
-        raw_lang = (data.get("language") or "").strip().lower()
-        lang = _normalize_lang(raw_lang, text)
-        return text, lang
+    async def _request() -> httpx.Response:
+        async with httpx.AsyncClient(timeout=GROQ_STT_BUDGET_S, verify=_SSL_CONTEXT) as client:
+            return await _groq_post(
+                client,
+                "audio/transcriptions",
+                files={"file": (filename, audio_bytes, "audio/wav")},
+                data={"model": GROQ_STT_MODEL, "response_format": "verbose_json"},
+            )
+
+    try:
+        resp = await asyncio.wait_for(_request(), timeout=GROQ_STT_BUDGET_S)
+    except (asyncio.TimeoutError, httpx.HTTPError) as e:
+        raise HTTPException(status_code=502, detail=f"Groq STT nicht erreichbar: {type(e).__name__}")
+
+    if resp.status_code == 429:
+        raise HTTPException(status_code=429, detail="Groq API Rate-Limit erreicht. Bitte kurz warten.")
+    if resp.status_code >= 400:
+        raise HTTPException(status_code=502, detail=f"Groq STT Fehler ({resp.status_code}): {resp.text[:250]}")
+    data = resp.json()
+    text = (data.get("text") or "").strip()
+    raw_lang = (data.get("language") or "").strip().lower()
+    return text, _normalize_lang(raw_lang, text)
+
+
+def _build_chat_payload(
+    model_name: str, messages: List[Dict[str, str]], max_tokens: int, temperature: float
+) -> Dict[str, Any]:
+    payload: Dict[str, Any] = {
+        "model": model_name,
+        "messages": messages,
+        "temperature": temperature,
+        "max_completion_tokens": max_tokens,
+    }
+    if model_name.startswith("openai/gpt-oss"):
+        payload["max_completion_tokens"] = max_tokens + REASONING_TOKEN_RESERVE
+        payload["reasoning_effort"] = "low"
+        payload["include_reasoning"] = False
+    return payload
 
 
 async def groq_chat(
-    system_prompt: str, messages: List[Dict[str, str]], max_tokens: int = 550, temperature: float = 0.15
+    system_prompt: str,
+    messages: List[Dict[str, str]],
+    max_tokens: int = 550,
+    temperature: float = 0.15,
+    budget_s: float = GROQ_CHAT_BUDGET_S,
 ) -> str:
+    """Probiert die Modelle der Reihe nach. Bei 429, Modellfehler oder leerer Antwort folgt das nächste."""
     payload_msgs = [{"role": "system", "content": system_prompt}] + messages
-    tried = set()
-    last_error = ""
+    models = list(dict.fromkeys(m for m in GROQ_FALLBACK_MODELS if m))
+    last_error = "kein Modell konfiguriert"
+    rate_limited = False
 
-    async with httpx.AsyncClient(timeout=40.0) as client:
-        for model_name in GROQ_FALLBACK_MODELS:
-            if not model_name or model_name in tried:
+    async with httpx.AsyncClient(verify=_SSL_CONTEXT) as client:
+        deadline = time.monotonic() + budget_s
+        for index, model_name in enumerate(models):
+            # Restzeit aufteilen, damit auch das Ersatzmodell noch an die Reihe kommt.
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.5:
+                last_error += " | Zeitbudget aufgebraucht"
+                break
+            timeout_s = remaining / (len(models) - index)
+            try:
+                resp = await asyncio.wait_for(
+                    _groq_post(
+                        client,
+                        "chat/completions",
+                        max_attempts=1,
+                        json=_build_chat_payload(model_name, payload_msgs, max_tokens, temperature),
+                        timeout=timeout_s,
+                    ),
+                    timeout=timeout_s,
+                )
+            except (asyncio.TimeoutError, httpx.HTTPError) as e:
+                last_error = f"{model_name} -> {type(e).__name__}"
                 continue
-            tried.add(model_name)
-            resp = await _groq_post(
-                client,
-                "chat/completions",
-                json={
-                    "model": model_name,
-                    "messages": payload_msgs,
-                    "temperature": temperature,
-                    "max_tokens": max_tokens,
-                },
-            )
+
             if resp.status_code == 200:
-                content = resp.json()["choices"][0]["message"]["content"] or ""
+                content = resp.json()["choices"][0]["message"].get("content") or ""
                 content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
-                return content
-            last_error = f"{model_name} -> HTTP {resp.status_code}: {resp.text[:200]}"
-            if resp.status_code in (400, 404):
+                if content:
+                    return content
+                last_error = f"{model_name} -> leere Antwort"
                 continue
-            break
 
+            rate_limited = rate_limited or resp.status_code == 429
+            last_error = f"{model_name} -> HTTP {resp.status_code}: {resp.text[:200]}"
+            if resp.status_code == 401:
+                break  # Ein anderes Modell hilft bei ungültigem Schlüssel nicht.
+
+    if rate_limited:
+        raise HTTPException(status_code=429, detail=f"Groq API Rate-Limit erreicht. Letzter Fehler: {last_error}")
     raise HTTPException(status_code=502, detail=f"Groq Chat Fehler: {last_error}")
 
 
@@ -376,10 +452,16 @@ async def translate_query_to_german(text: str, lang: str) -> str:
     )
     try:
         translated = await groq_chat(
-            sys_p, [{"role": "user", "content": text}], max_tokens=80, temperature=0.0
+            sys_p,
+            [{"role": "user", "content": text}],
+            max_tokens=80,
+            temperature=0.0,
+            budget_s=GROQ_TRANSLATE_BUDGET_S,
         )
         return translated.splitlines()[0].strip().strip('"').strip("'") or text
-    except Exception:
+    except Exception as e:
+        detail = getattr(e, "detail", None) or e
+        print(f"[WARNUNG] Übersetzung fehlgeschlagen, suche mit Originaltext: {detail}", flush=True)
         return text
 
 
@@ -439,18 +521,24 @@ async def generate_edge_tts_base64(text: str, lang: str, speed_pct: int = -12) -
     if not text:
         return None
     voice = EDGE_TTS_VOICES.get(lang, "de-DE-KatjaNeural")
-    try:
+
+    async def _collect_audio() -> bytes:
         comm = edge_tts.Communicate(text=text, voice=voice, rate=f"{speed_pct:+d}%")
-        audio_chunks: List[bytes] = []
+        audio = bytearray()
         async for chunk in comm.stream():
             if chunk.get("type") == "audio":
                 audio_data = chunk.get("data")
                 if isinstance(audio_data, bytes):
-                    audio_chunks.append(audio_data)
-        if audio_chunks:
-            return base64.b64encode(b"".join(audio_chunks)).decode("ascii")
+                    audio.extend(audio_data)
+        return bytes(audio)
+
+    try:
+        audio_bytes = await asyncio.wait_for(_collect_audio(), timeout=EDGE_TTS_BUDGET_S)
+        if audio_bytes:
+            return base64.b64encode(audio_bytes).decode("ascii")
+        print("[WARNUNG] edge-tts hat kein Audio geliefert.", flush=True)
     except Exception as e:
-        print(f"[WARNUNG] edge-tts fehlgeschlagen: {e}", flush=True)
+        print(f"[WARNUNG] edge-tts fehlgeschlagen: {type(e).__name__}: {e}", flush=True)
     return None
 
 
@@ -501,7 +589,9 @@ store = OfflineHybridStore(BUNDLE_PATH)
 
 
 def verify_api_key(x_api_key: str = Header(default="")) -> None:
-    if x_api_key != ROBOT_API_KEY:
+    if not ROBOT_API_KEY:
+        raise HTTPException(status_code=503, detail="ROBOT_API_KEY ist auf dem Server nicht gesetzt (.env).")
+    if not secrets.compare_digest(x_api_key.encode("utf-8"), ROBOT_API_KEY.encode("utf-8")):
         raise HTTPException(status_code=401, detail="Ungültiger oder fehlender X-API-Key.")
 
 
@@ -529,10 +619,13 @@ class RobotConverseResponse(BaseModel):
 
 @app.get("/health")
 async def health():
+    # Prüft nur die Konfiguration. Ob der Groq-Key gültig ist, zeigt erst eine echte Anfrage.
+    ready = bool(store.chunks) and _groq_key_configured() and bool(ROBOT_API_KEY)
     return {
-        "status": "healthy",
+        "status": "healthy" if ready else "degraded",
         "chunks_loaded": len(store.chunks),
-        "groq_key_set": bool(GROQ_API_KEY and GROQ_API_KEY != "gsk_hier_deinen_key_einfuegen"),
+        "groq_key_set": _groq_key_configured(),
+        "robot_api_key_set": bool(ROBOT_API_KEY),
         "stt_model": GROQ_STT_MODEL,
         "chat_model": GROQ_CHAT_MODEL,
         "acapela_langs": sorted(NAVEL_ACAPELA_LANGS),

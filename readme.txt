@@ -130,4 +130,28 @@ services/              Microservices (Quality-Gate, ETL, RAG,
 shared/                Gemeinsame Pydantic-Schemas & Logger
 requirements-dev.txt   Python-Abhängigkeiten für Entwicklung/Evaluation
 requirements-robot.txt Abhängigkeiten für den Robotik-Betrieb
-start_dev_stack.ps1    PowerShell-Startskript für den gesamten Stack
+start_dev_stack.ps1    PowerShell-Startskript für den Entwicklungs-Stack
+start_robot_server.ps1 PowerShell-Startskript für den Roboter-Server
+server_runtime/        Schlanker Server für den Roboterbetrieb (Groq)
+robot_client/          Client und Startskript für den Navel-Roboter
+tests/                 Automatische Tests für Roboter-Server und Client
+docs/robot-test.md     Anleitung und Testprotokoll für den Roboter
+
+
+8. ROBOTERBETRIEB (NAVEL)
+------------------------------------------------------------------------
+Für den Roboter werden Ollama und start_dev_stack.ps1 NICHT benötigt.
+Es läuft je ein Programm auf dem Laptop und auf dem Roboter. Beide
+müssen im selben privaten WLAN sein. Der Laptop braucht Internet und
+einen Groq-API-Key in der .env.
+
+- Test nur am Laptop:   .\start_robot_server.ps1 -Simulate
+- Server auf Laptop:    .\start_robot_server.ps1
+- Selbsttest (Navel):   bash run_on_navel.sh --check
+- Client (Navel):       bash run_on_navel.sh
+
+Einrichtung, Testprotokoll, Fehlerhilfe, Datenschutz und offene Punkte
+stehen in docs/robot-test.md.
+
+WICHTIG: Noch kein Test mit Betroffenen! Zuerst müssen die dort
+genannten offenen Punkte beim Krisenschutz geklärt sein.
