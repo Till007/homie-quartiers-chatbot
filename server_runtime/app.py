@@ -1,17 +1,19 @@
 """
 server_runtime/app.py
-Schlanker Production-Voice-Server für Laptop (im Hotspot) oder günstigen vServer.
-Entkoppelt von Quality-Gate, ETL und Gradio-UI.
+Konsolidierter Production-Server für den 2-GB IONOS vServer (Ubuntu 24.04 + PM2).
 
-Funktionen:
-- Groq Whisper STT (whisper-large-v3-turbo)
-- Deterministischer 3-Stufen Safety- & Krisen-Interceptor (FA-06 / SA-06)
-- Offline-Hybrid-Suche (Wort-BM25 + Zeichen-4-Gramm-BM25) auf server_runtime/knowledge_bundle.json
-- Gestuftes Antwort-Routing:
-    * Starker Quellenbezug (striktes Grounding) für alle Pflege-, Beratungs- & Hildesheim-Angebote
-    * Natürliche Antworten auf Smalltalk & harmloses Allgemeinwissen (z. B. "Wie geht es dir?", Bundesländer)
-    * Kontrollierter AWO-Fallback, wenn eine lokale Beratungsfrage nicht in den Dokumenten steht
-- Hybrid-TTS: 'acapela' (Navel Lip-Sync für DE/EN) & 'audio' (edge-tts MP3 für TR/AR/UK/RU)
+Pipeline:
+1. Input: Navel-Roboter Audio -> Mistral Voxtral STT (/v1/audio/transcriptions)
+2. Pre-Retrieval: Deterministischer 3-Stufen Safety- & Krisen-Interceptor (FA-06 / SA-06)
+3. Mitte: Mistral Cloud LLM mit nativem Tool-Calling:
+   - Tool 1 (Primär): search_hildesheim_knowledge (Live-Hybrid-BM25 + N-Gramm auf eigener Datenbank)
+   - Tool 2 (DB-Filter): list_hildesheim_facilities (Stadtteil, Kategorie, Barrierefreiheit, Sprache)
+   - Tool 3 (Kontext): get_current_datetime (Aktuelle Zeit in Hildesheim für Öffnungszeiten)
+   - Tool 4 (Fallback): search_and_fetch_web (Offen mit Blacklist; NUR wenn eigene DB < Schwellenwert,
+     mit verpflichtendem Hinweis, dass die Information aus dem Internet stammt!)
+4. Output: Hybrid-TTS ('acapela' mit Lip-Sync für DE/EN, kostenloses edge-tts MP3 für TR/AR/UK/RU)
+   + Gestik- & Mimik-Signale (emotion, gesture) + optionaler Augen-QR-Code.
+5. Hintergrund-Steuerung: Integriertes Quality-Gate + ETL + Live-Hot-Reload + Live-Config & Logs.
 """
 
 import asyncio
@@ -22,41 +24,63 @@ import math
 import os
 import re
 import secrets
+import shutil
 import time
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, unquote, urlparse
+from zoneinfo import ZoneInfo
 
 import edge_tts
 import httpx
+import trafilatura
+from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse
 from langdetect import LangDetectException, detect
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from rank_bm25 import BM25Okapi
+
+from services.etl_ingest_service.extractor import DocumentExtractor
+from services.etl_ingest_service.transformer import DocumentTransformer
+from services.quality_gate_service.pipeline import QualityGatePipeline
+from shared.schemas import (
+    ETLProcessResponse,
+    QualityInspectionRequest,
+    ScrapeUrlRequest,
+)
 
 load_dotenv()
 
 # =====================================================================
-# 1. KONFIGURATION (aus .env)
+# 1. PFADE & BASIS-KONFIGURATION
 # =====================================================================
 
-GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
-GROQ_STT_MODEL = os.getenv("GROQ_STT_MODEL", "whisper-large-v3-turbo").strip()
-GROQ_CHAT_MODEL = os.getenv("GROQ_CHAT_MODEL", "llama-3.3-70b-versatile").strip()
-GROQ_FALLBACK_MODELS = [
-    GROQ_CHAT_MODEL,
-    "llama-3.1-8b-instant",
-    "openai/gpt-oss-120b",
-    "openai/gpt-oss-20b",
+MISTRAL_API_KEY = os.getenv("MISTRAL_API_KEY", "").strip()
+MISTRAL_STT_MODELS = [
+    os.getenv("MISTRAL_STT_MODEL", "voxtral-mini-latest").strip(),
+    "voxtral-mini-2507",
 ]
+ROBOT_API_KEY = os.getenv("ROBOT_API_KEY", "homie-vserver-secret").strip()
+ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", ROBOT_API_KEY).strip()
 
-ROBOT_API_KEY = os.getenv("ROBOT_API_KEY", "homie-lokal-2026").strip()
-BUNDLE_PATH = Path(os.getenv("KNOWLEDGE_BUNDLE_PATH", "server_runtime/knowledge_bundle.json"))
-SCORE_THRESHOLD = float(os.getenv("SCORE_THRESHOLD", "0.32"))
-
-ENABLE_QR_URL = os.getenv("ENABLE_QR_URL", "false").strip().lower() == "true"
+ENABLE_QR_URL = os.getenv("ENABLE_QR_URL", "true").strip().lower() == "true"
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "http://127.0.0.1:8080").rstrip("/")
+
+DATA_DIR = Path("data")
+RAW_INBOX_DIR = DATA_DIR / "raw_inbox"
+QUARANTINE_DIR = DATA_DIR / "quarantine"
+PROCESSED_CHUNKS_DIR = DATA_DIR / "processed_chunks"
+AUDIT_LOGS_DIR = DATA_DIR / "audit_logs"
+RUNTIME_CONFIG_PATH = DATA_DIR / "runtime_config.json"
+INTERACTION_LOG_PATH = DATA_DIR / "robot_logs.jsonl"
+BUNDLE_PATH = Path(os.getenv("KNOWLEDGE_BUNDLE_PATH", "server_runtime/knowledge_bundle.json"))
+BLACKLIST_CFG_PATH = Path("config/whitelist_hildesheim.json")
+
+for _d in (RAW_INBOX_DIR, QUARANTINE_DIR, PROCESSED_CHUNKS_DIR, AUDIT_LOGS_DIR):
+    _d.mkdir(parents=True, exist_ok=True)
 
 NAVEL_ACAPELA_LANGS = {
     lang.strip().lower()
@@ -66,7 +90,6 @@ NAVEL_ACAPELA_LANGS = {
 ACAPELA_LANG_TAGS = {
     "de": "de1", "en": "en1", "es": "es1", "it": "it1", "nl": "nl1", "pt": "pt1", "sw": "sw1"
 }
-
 EDGE_TTS_VOICES = {
     "de": "de-DE-KatjaNeural",
     "en": "en-US-AriaNeural",
@@ -75,7 +98,6 @@ EDGE_TTS_VOICES = {
     "uk": "uk-UA-PolinaNeural",
     "ru": "ru-RU-SvetlanaNeural",
 }
-
 LANGUAGE_NAMES = {
     "de": "Deutsch",
     "en": "Englisch (English)",
@@ -84,7 +106,6 @@ LANGUAGE_NAMES = {
     "uk": "Ukrainisch (Українська)",
     "ru": "Russisch (Русский)",
 }
-
 GERMAN_STOPWORDS = {
     "ich", "du", "er", "sie", "es", "wir", "ihr", "ein", "eine", "einen", "einem", "einer",
     "der", "die", "das", "den", "dem", "des", "und", "oder", "aber", "mit", "von", "zu",
@@ -92,7 +113,6 @@ GERMAN_STOPWORDS = {
     "ist", "sind", "war", "kann", "können", "habe", "haben", "will", "möchte", "gibt",
     "wo", "wie", "was", "wann", "wer", "hier", "dort", "bitte", "mir", "mich", "uns",
 }
-
 ANTI_DISCRIMINATION_MAP = {
     r"\bAltenheim(?:e|en|s)?\b": "Seniorenzentrum",
     r"\bAltersheim(?:e|en|s)?\b": "Seniorenzentrum",
@@ -102,7 +122,37 @@ ANTI_DISCRIMINATION_MAP = {
 }
 
 # =====================================================================
-# 2. DETERMINISTISCHER 3-STUFEN SAFETY- & KRISEN-INTERCEPTOR (FA-06/SA-06)
+# 2. LIVE-KONFIGURATION (Über Gradio-UI steuerbar ohne Neustart)
+# =====================================================================
+
+class RuntimeConfig(BaseModel):
+    mistral_chat_model: str = Field(default="mistral-small-latest")
+    score_threshold: float = Field(default=0.35, ge=0.05, le=0.90)
+    language_level: str = Field(default="simple")  # simple, easy, standard
+    tts_speed_acapela: int = Field(default=85, ge=65, le=120)
+    tts_speed_edge_pct: int = Field(default=-12, ge=-35, le=20)
+    enable_web_fallback: bool = Field(default=True)
+    max_sentences: int = Field(default=4, ge=2, le=8)
+    custom_system_hint: str = Field(default="")
+
+
+def load_runtime_config() -> RuntimeConfig:
+    if RUNTIME_CONFIG_PATH.exists():
+        try:
+            return RuntimeConfig.model_validate_json(RUNTIME_CONFIG_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    cfg = RuntimeConfig()
+    save_runtime_config(cfg)
+    return cfg
+
+
+def save_runtime_config(cfg: RuntimeConfig) -> None:
+    RUNTIME_CONFIG_PATH.write_text(cfg.model_dump_json(indent=2), encoding="utf-8")
+
+
+# =====================================================================
+# 3. DETERMINISTISCHER 3-STUFEN SAFETY- & KRISEN-INTERCEPTOR
 # =====================================================================
 
 SUICIDE_TRIGGERS = [
@@ -144,6 +194,7 @@ def check_safety_guard(text: str, lang: str) -> Tuple[Optional[Dict[str, Any]], 
             {
                 "answer_text": spoken,
                 "emotion": "sad",
+                "gesture": "empathy",
                 "is_sensitive_topic": True,
                 "card": {
                     "title": "Akute Krisenhilfe Hildesheim (24/7)",
@@ -166,6 +217,7 @@ def check_safety_guard(text: str, lang: str) -> Tuple[Optional[Dict[str, Any]], 
             {
                 "answer_text": spoken,
                 "emotion": "sad",
+                "gesture": "empathy",
                 "is_sensitive_topic": True,
                 "card": {
                     "title": "Schutz & Hilfe bei Gewalt (Hildesheim)",
@@ -185,6 +237,7 @@ def check_safety_guard(text: str, lang: str) -> Tuple[Optional[Dict[str, Any]], 
                     "und beantworte keine unangemessenen Anfragen. Bei Fragen zu Hilfsangeboten bin ich gerne für Sie da."
                 ),
                 "emotion": "neutral",
+                "gesture": "idle",
                 "is_sensitive_topic": True,
                 "card": None,
             },
@@ -201,15 +254,15 @@ def check_safety_guard(text: str, lang: str) -> Tuple[Optional[Dict[str, Any]], 
 
 
 # =====================================================================
-# 3. OFFLINE-HYBRID-SUCHE (Wort-BM25 + Zeichen-4-Gramm-BM25)
+# 4. LIVE-HYBRID-WISSENSSPEICHER (Auto-Reload nach jedem ETL-Upload!)
 # =====================================================================
 
-class OfflineHybridStore:
-    def __init__(self, bundle_path: Path):
+class LiveHybridStore:
+    def __init__(self):
         self.chunks: List[Dict[str, Any]] = []
         self.word_bm25: Optional[BM25Okapi] = None
         self.ngram_bm25: Optional[BM25Okapi] = None
-        self.load(bundle_path)
+        self.reload()
 
     def _word_tokens(self, text: str) -> List[str]:
         cleaned = re.sub(r"[^\w\säöüßÄÖÜçğıöşüÇĞİÖŞÜ]", " ", text.lower())
@@ -226,24 +279,96 @@ class OfflineHybridStore:
                     grams.append(w[i : i + n])
         return grams
 
-    def load(self, bundle_path: Path) -> None:
-        if not bundle_path.exists():
-            print(f"[WARNUNG] Kein Wissenspaket unter {bundle_path} gefunden! Starte leer.", flush=True)
-            return
-        data = json.loads(bundle_path.read_text(encoding="utf-8"))
-        self.chunks = data.get("chunks", [])
-        if not self.chunks:
-            return
+    def reload(self) -> int:
+        """Lädt alle geprüften Chunks direkt aus data/processed_chunks/ (oder Fallback-Bundle)."""
+        loaded: List[Dict[str, Any]] = []
+        seen_ids = set()
 
-        word_corpus = [self._word_tokens(c.get("text_for_indexing", "")) for c in self.chunks]
-        ngram_corpus = [self._char_ngrams(c.get("text_for_indexing", "")) for c in self.chunks]
-        self.word_bm25 = BM25Okapi(word_corpus)
-        self.ngram_bm25 = BM25Okapi(ngram_corpus)
-        print(f"[OK] Offline-Wissenspaket geladen: {len(self.chunks)} Chunks (Wort + N-Gramm BM25).", flush=True)
+        json_files = sorted(PROCESSED_CHUNKS_DIR.glob("*.json")) if PROCESSED_CHUNKS_DIR.exists() else []
+        for jf in json_files:
+            try:
+                raw_list = json.loads(jf.read_text(encoding="utf-8"))
+                if not isinstance(raw_list, list):
+                    continue
+                for item in raw_list:
+                    cid = item.get("chunk_id")
+                    if not cid or cid in seen_ids:
+                        continue
+                    seen_ids.add(cid)
+                    loaded.append(item)
+            except Exception as e:
+                print(f"[Warnung] Konnte {jf.name} nicht laden: {e}", flush=True)
 
-    def search(self, german_query: str, top_k: int = 3) -> Tuple[List[Dict[str, Any]], float]:
+        if not loaded and BUNDLE_PATH.exists():
+            try:
+                bdata = json.loads(BUNDLE_PATH.read_text(encoding="utf-8"))
+                loaded = bdata.get("chunks", [])
+            except Exception as e:
+                print(f"[Warnung] Fallback-Bundle fehlgeschlagen: {e}", flush=True)
+
+        self.chunks = loaded
+        if self.chunks:
+            word_corpus = [self._word_tokens(c.get("text_for_indexing", "")) for c in self.chunks]
+            ngram_corpus = [self._char_ngrams(c.get("text_for_indexing", "")) for c in self.chunks]
+            self.word_bm25 = BM25Okapi(word_corpus)
+            self.ngram_bm25 = BM25Okapi(ngram_corpus)
+        else:
+            self.word_bm25 = None
+            self.ngram_bm25 = None
+
+        print(f"[OK] Live-Wissensbasis geladen: {len(self.chunks)} Chunks.", flush=True)
+        return len(self.chunks)
+
+    def get_inventory(self) -> List[Dict[str, Any]]:
+        docs: Dict[str, Dict[str, Any]] = {}
+        for ch in self.chunks:
+            m = ch.get("metadata", {})
+            did = ch.get("doc_id") or m.get("doc_id") or "UNBEKANNT"
+            if did not in docs:
+                docs[did] = {
+                    "doc_id": did,
+                    "title": m.get("title", ""),
+                    "publisher": m.get("publisher", "Unbekannt"),
+                    "category": m.get("category", "Allgemein"),
+                    "district": m.get("district", "Hildesheim-Gesamt"),
+                    "chunks": 0,
+                    "valid_until": m.get("valid_until") or "Unbefristet",
+                    "status": m.get("status", "unofficial"),
+                    "barrier_free": bool(m.get("barrier_free_wheelchair", False)),
+                    "service_languages": m.get("service_languages", ["de"]),
+                    "phone": m.get("phone"),
+                    "address": m.get("address"),
+                }
+            docs[did]["chunks"] += 1
+        return list(docs.values())
+
+    def search(
+        self,
+        german_query: str,
+        top_k: int = 4,
+        district: Optional[str] = None,
+        barrier_free_only: bool = False,
+        service_language: Optional[str] = None,
+    ) -> Tuple[List[Dict[str, Any]], float]:
         if not self.chunks or self.word_bm25 is None or self.ngram_bm25 is None:
             return [], 0.0
+
+        allowed_indices = []
+        for idx, ch in enumerate(self.chunks):
+            m = ch.get("metadata", {})
+            if district and district.lower() not in str(m.get("district", "")).lower():
+                continue
+            if barrier_free_only and not m.get("barrier_free_wheelchair", False):
+                continue
+            if service_language:
+                slangs = [s.lower() for s in m.get("service_languages", ["de"])]
+                if service_language.lower() not in slangs:
+                    continue
+            allowed_indices.append(idx)
+
+        if not allowed_indices:
+            allowed_indices = list(range(len(self.chunks)))
+        allowed_set = set(allowed_indices)
 
         q_words = self._word_tokens(german_query)
         q_ngrams = self._char_ngrams(german_query)
@@ -253,8 +378,8 @@ class OfflineHybridStore:
         w_scores = self.word_bm25.get_scores(q_words) if q_words else [0.0] * len(self.chunks)
         n_scores = self.ngram_bm25.get_scores(q_ngrams) if q_ngrams else [0.0] * len(self.chunks)
 
-        top_w = sorted(range(len(self.chunks)), key=lambda i: float(w_scores[i]), reverse=True)[:12]
-        top_n = sorted(range(len(self.chunks)), key=lambda i: float(n_scores[i]), reverse=True)[:12]
+        top_w = sorted(allowed_indices, key=lambda i: float(w_scores[i]), reverse=True)[:15]
+        top_n = sorted(allowed_indices, key=lambda i: float(n_scores[i]), reverse=True)[:15]
 
         rrf: Dict[int, float] = {}
         for rank, idx in enumerate(top_w, start=1):
@@ -267,12 +392,12 @@ class OfflineHybridStore:
         if not rrf:
             return [], 0.0
 
-        candidates = sorted(rrf.keys(), key=lambda i: rrf[i], reverse=True)[: max(top_k * 2, 6)]
+        candidates = [i for i in sorted(rrf.keys(), key=lambda i: rrf[i], reverse=True) if i in allowed_set][:8]
         scored: List[Dict[str, Any]] = []
 
         for idx in candidates:
             ch = self.chunks[idx]
-            meta = ch["metadata"]
+            meta = ch.get("metadata", {})
             w_raw = max(0.0, float(w_scores[idx]))
             n_raw = max(0.0, float(n_scores[idx]))
 
@@ -294,93 +419,255 @@ class OfflineHybridStore:
 
 
 # =====================================================================
-# 4. GROQ API HELPER (STT & CHAT MIT AUTOMATISCHEM MODEL-FALLBACK)
+# 5. BLACKLIST-WEB-FALLBACK TOOL (Offen, aber geschützt durch Blacklist)
 # =====================================================================
 
-async def _groq_post(
-    client: httpx.AsyncClient, path: str, **kwargs: Any
-) -> httpx.Response:
-    if not GROQ_API_KEY or GROQ_API_KEY == "gsk_hier_deinen_key_einfuegen":
-        raise HTTPException(status_code=500, detail="GROQ_API_KEY ist in .env nicht korrekt gesetzt.")
+def _load_blacklist() -> Tuple[List[str], List[str]]:
+    if BLACKLIST_CFG_PATH.exists():
+        try:
+            cfg = json.loads(BLACKLIST_CFG_PATH.read_text(encoding="utf-8"))
+            return cfg.get("blocked_domains", []), cfg.get("blocked_url_patterns", [])
+        except Exception:
+            pass
+    return ["facebook.com", "instagram.com", "tiktok.com", "amazon.de"], ["/login", "/warenkorb"]
 
-    url = f"https://api.groq.com/openai/v1/{path.lstrip('/')}"
+
+def _is_url_blacklisted(url: str) -> bool:
+    low = url.lower()
+    blocked_domains, blocked_patterns = _load_blacklist()
+    host = urlparse(low).netloc.replace("www.", "")
+    if any(bd in host for bd in blocked_domains):
+        return True
+    if any(bp in low for bp in blocked_patterns):
+        return True
+    return False
+
+
+async def tool_search_and_fetch_web(query: str, direct_url: Optional[str] = None) -> Dict[str, Any]:
+    """
+    Offene Internet-Suche / Seitenabruf mit strikter Blacklist-Prüfung.
+    Wird vom LLM NUR aufgerufen, wenn die eigene Hildesheim-Datenbank unter dem Schwellenwert lag.
+    """
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; HOMIE-Hildesheim-Bot/2.0)"}
+
+    if direct_url:
+        if _is_url_blacklisted(direct_url):
+            return {"error": f"URL '{direct_url}' ist durch die Blacklist gesperrt."}
+        try:
+            async with httpx.AsyncClient(timeout=12.0, follow_redirects=True, headers=headers) as client:
+                r = await client.get(direct_url)
+                r.raise_for_status()
+                extracted = trafilatura.extract(r.text, include_comments=False) or ""
+                return {
+                    "source_type": "INTERNET_FALLBACK",
+                    "mandatory_notice": (
+                        "PFLICHT-HINWEIS: Sage der Person ausdrücklich, dass diese Information "
+                        "aus dem Internet stammt und nicht aus der geprüften AWO-Datenbank."
+                    ),
+                    "url": direct_url,
+                    "content": extracted[:2400],
+                }
+        except Exception as e:
+            return {"error": f"Webseite konnte nicht abgerufen werden: {e}"}
+
+    # DuckDuckGo HTML-Suche (kostenlos, ohne API-Key, Blacklist-gefiltert)
+    try:
+        async with httpx.AsyncClient(timeout=12.0, follow_redirects=True, headers=headers) as client:
+            resp = await client.post(
+                "https://html.duckduckgo.com/html/",
+                data={"q": query, "kl": "de-de"},
+            )
+            resp.raise_for_status()
+            soup = BeautifulSoup(resp.text, "html.parser")
+            results = []
+            for res_div in soup.select(".result")[:8]:
+                link_el = res_div.select_one("a.result__a")
+                snip_el = res_div.select_one(".result__snippet")
+                if not link_el:
+                    continue
+                raw_href = str(link_el.get("href", ""))
+                # DuckDuckGo Redirect-URL entpacken (?uddg=...)
+                if "uddg=" in raw_href:
+                    qs = parse_qs(urlparse(raw_href).query)
+                    href = unquote(qs.get("uddg", [raw_href])[0])
+                else:
+                    href = raw_href
+
+                if not href.startswith("http") or _is_url_blacklisted(href):
+                    continue
+
+                results.append(
+                    {
+                        "title": link_el.get_text(" ", strip=True),
+                        "url": href,
+                        "snippet": snip_el.get_text(" ", strip=True) if snip_el else "",
+                    }
+                )
+                if len(results) >= 3:
+                    break
+
+            # Haupttext der ersten nicht-blockierten Seite kurz nachladen für bessere Fakten
+            top_page_excerpt = ""
+            if results:
+                try:
+                    page_r = await client.get(results[0]["url"], timeout=8.0)
+                    if page_r.status_code == 200:
+                        top_page_excerpt = (trafilatura.extract(page_r.text, include_comments=False) or "")[:1500]
+                except Exception:
+                    pass
+
+            return {
+                "source_type": "INTERNET_FALLBACK",
+                "mandatory_notice": (
+                    "PFLICHT-HINWEIS: Weise die Person in deiner Antwort ausdrücklich darauf hin, "
+                    "dass diese Information aus dem Internet stammt und nicht aus deiner geprüften AWO-Datenbank."
+                ),
+                "results": results,
+                "top_page_excerpt": top_page_excerpt,
+            }
+    except Exception as e:
+        return {"error": f"Internetsuche fehlgeschlagen: {e}"}
+
+
+# =====================================================================
+# 6. MISTRAL API HELPER (STT + TOOL-CALLING AGENT)
+# =====================================================================
+
+async def _mistral_post(client: httpx.AsyncClient, path: str, **kwargs: Any) -> httpx.Response:
+    if not MISTRAL_API_KEY:
+        raise HTTPException(status_code=500, detail="MISTRAL_API_KEY ist in .env nicht gesetzt.")
+    url = f"https://api.mistral.ai/v1/{path.lstrip('/')}"
     headers = kwargs.pop("headers", {})
-    headers["Authorization"] = f"Bearer {GROQ_API_KEY}"
+    headers["Authorization"] = f"Bearer {MISTRAL_API_KEY}"
 
-    for attempt in range(3):
+    for attempt in range(4):
         resp = await client.post(url, headers=headers, **kwargs)
         if resp.status_code == 429:
-            await asyncio.sleep(1.5 * (attempt + 1))
+            await asyncio.sleep(1.2 * (attempt + 1))
             continue
         return resp
-    raise HTTPException(status_code=429, detail="Groq API Rate-Limit erreicht. Bitte kurz warten.")
+    raise HTTPException(status_code=429, detail="Mistral API Rate-Limit erreicht.")
 
 
-async def groq_transcribe(audio_bytes: bytes, filename: str) -> Tuple[str, str]:
+async def mistral_transcribe(audio_bytes: bytes, filename: str) -> Tuple[str, str]:
+    last_err = ""
     async with httpx.AsyncClient(timeout=35.0) as client:
-        resp = await _groq_post(
-            client,
-            "audio/transcriptions",
-            files={"file": (filename, audio_bytes, "audio/wav")},
-            data={"model": GROQ_STT_MODEL, "response_format": "verbose_json"},
-        )
-        if resp.status_code >= 400:
-            raise HTTPException(status_code=502, detail=f"Groq STT Fehler ({resp.status_code}): {resp.text[:250]}")
-        data = resp.json()
-        text = (data.get("text") or "").strip()
-        raw_lang = (data.get("language") or "").strip().lower()
-        lang = _normalize_lang(raw_lang, text)
-        return text, lang
-
-
-async def groq_chat(
-    system_prompt: str, messages: List[Dict[str, str]], max_tokens: int = 550, temperature: float = 0.15
-) -> str:
-    payload_msgs = [{"role": "system", "content": system_prompt}] + messages
-    tried = set()
-    last_error = ""
-
-    async with httpx.AsyncClient(timeout=40.0) as client:
-        for model_name in GROQ_FALLBACK_MODELS:
-            if not model_name or model_name in tried:
+        for stt_model in MISTRAL_STT_MODELS:
+            if not stt_model:
                 continue
-            tried.add(model_name)
-            resp = await _groq_post(
+            resp = await _mistral_post(
                 client,
-                "chat/completions",
-                json={
-                    "model": model_name,
-                    "messages": payload_msgs,
-                    "temperature": temperature,
-                    "max_tokens": max_tokens,
-                },
+                "audio/transcriptions",
+                files={"file": (filename, audio_bytes, "audio/wav")},
+                data={"model": stt_model},
             )
             if resp.status_code == 200:
-                content = resp.json()["choices"][0]["message"]["content"] or ""
-                content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
-                return content
-            last_error = f"{model_name} -> HTTP {resp.status_code}: {resp.text[:200]}"
+                data = resp.json()
+                text = (data.get("text") or "").strip()
+                raw_lang = (data.get("language") or "").strip().lower()
+                return text, _normalize_lang(raw_lang, text)
+            last_err = f"{stt_model}: HTTP {resp.status_code} {resp.text[:200]}"
             if resp.status_code in (400, 404):
                 continue
             break
+    raise HTTPException(status_code=502, detail=f"Mistral STT Fehler: {last_err}")
 
-    raise HTTPException(status_code=502, detail=f"Groq Chat Fehler: {last_error}")
 
+def _build_mistral_tools(enable_web: bool) -> List[Dict[str, Any]]:
+    tools: List[Dict[str, Any]] = [
+        {
+            "type": "function",
+            "function": {
+                "name": "search_hildesheim_knowledge",
+                "description": (
+                    "PRIMÄRES WERKZEUG: Durchsucht die geprüfte, offizielle AWO- & Quartiers-Datenbank "
+                    "für Hildesheim (Pflege, Beratung, Senioren, Migration, Kontakte, Öffnungszeiten). "
+                    "Muss bei jeder fachlichen oder lokalen Frage ZUERST aufgerufen werden! "
+                    "Übergib 'german_query' immer auf DEUTSCH."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "german_query": {
+                            "type": "string",
+                            "description": "Präzise deutsche Suchanfrage mit relevanten Stichworten.",
+                        },
+                        "district": {
+                            "type": "string",
+                            "description": "Optionaler Hildesheimer Stadtteil (z. B. Nordstadt, Moritzberg).",
+                        },
+                        "barrier_free_only": {
+                            "type": "boolean",
+                            "description": "True, wenn ausdrücklich nach rollstuhlgerechten/barrierefreien Angeboten gefragt wird.",
+                        },
+                        "service_language": {
+                            "type": "string",
+                            "description": "Optionaler Sprachcode (tr, ar, uk, ru, en), falls Vor-Ort-Beratung in dieser Sprache gesucht wird.",
+                        },
+                    },
+                    "required": ["german_query"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "list_hildesheim_facilities",
+                "description": (
+                    "Listet strukturierte Einrichtungen & Dokumente aus der lokalen Datenbank nach "
+                    "Kategorie, Stadtteil oder Barrierefreiheit auf (z. B. für Übersichtsfragen)."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "category": {"type": "string", "description": "Optional, z. B. Pflege, Mobilität, Beratung."},
+                        "district": {"type": "string", "description": "Optionaler Stadtteil in Hildesheim."},
+                        "barrier_free_only": {"type": "boolean"},
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_current_datetime",
+                "description": "Liefert das aktuelle Datum, den Wochentag und die Uhrzeit in Hildesheim (z. B. um zu prüfen, ob eine Stelle gerade geöffnet hat).",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        },
+    ]
 
-async def translate_query_to_german(text: str, lang: str) -> str:
-    if lang == "de":
-        return text
-    sys_p = (
-        "Übersetze die folgende gesprochene Frage in eine kurze, präzise deutsche Suchanfrage. "
-        "Gib AUSSCHLIESSLICH die deutsche Übersetzung aus!"
-    )
-    try:
-        translated = await groq_chat(
-            sys_p, [{"role": "user", "content": text}], max_tokens=80, temperature=0.0
+    if enable_web:
+        tools.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": "search_and_fetch_web",
+                    "description": (
+                        "FALLBACK-WERKZEUG (INTERNET): Darf NUR aufgerufen werden, NACHDEM "
+                        "search_hildesheim_knowledge 'passed_threshold: false' zurückgegeben hat oder "
+                        "keine Antwort in der eigenen Datenbank lag! Blockiert automatisch ungeeignete "
+                        "Seiten per Blacklist. Wenn du dieses Tool nutzt, MUSST du dem Nutzer sagen, "
+                        "dass die Info aus dem Internet stammt."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": {
+                                "type": "string",
+                                "description": "Suchanfrage für das Internet (am besten auf Deutsch mit Ortsbezug Hildesheim).",
+                            },
+                            "direct_url": {
+                                "type": "string",
+                                "description": "Optional: direkte URL einer Webseite, die ausgelesen werden soll.",
+                            },
+                        },
+                        "required": ["query"],
+                    },
+                },
+            }
         )
-        return translated.splitlines()[0].strip().strip('"').strip("'") or text
-    except Exception:
-        return text
+    return tools
 
 
 def _normalize_lang(raw_lang: str, text: str) -> str:
@@ -408,30 +695,29 @@ def _normalize_lang(raw_lang: str, text: str) -> str:
     return "de"
 
 
-def _apply_post_filters(text: str, lang: str, allowed_sources_text: str = "") -> str:
-    """
-    1. Bereinigt Markdown/Sternchen/URLs für natürliche Sprachausgabe.
-    2. Wendet Antidiskriminierungs-Ersetzungen im Deutschen an.
-    3. Halluzinationsschutz (SA-04): Entfernt lokale Telefonnummern (05121...), die NICHT in den Quellen vorkommen.
-    """
+def _extract_robot_tags(raw_text: str) -> Tuple[str, str, str]:
+    """Extrahiert optionales Steuer-Tag [ROBOT:emotion|gesture] am Ende der LLM-Antwort."""
+    emotion = "happy"
+    gesture = "explain"
+    match = re.search(r"\[ROBOT:(\w+)\|(\w+)\]\s*$", raw_text.strip(), re.IGNORECASE)
+    if match:
+        cand_em = match.group(1).lower()
+        cand_ge = match.group(2).lower()
+        if cand_em in ("happy", "neutral", "sad"):
+            emotion = cand_em
+        if cand_ge in ("welcome", "nod", "explain", "empathy", "idle"):
+            gesture = cand_ge
+        raw_text = raw_text[: match.start()].strip()
+    return raw_text, emotion, gesture
+
+
+def _apply_post_filters(text: str, lang: str) -> str:
     cleaned = text.replace("·", "")
     cleaned = re.sub(r"https?://\S+", "", cleaned)
     cleaned = re.sub(r"[*_#`~\[\]()<>|]", " ", cleaned)
-
     if lang == "de":
         for pattern, replacement in ANTI_DISCRIMINATION_MAP.items():
             cleaned = re.sub(pattern, replacement, cleaned, flags=re.IGNORECASE)
-
-    # Deterministische Telefonnummern-Prüfung gegen die übergebenen Quellen
-    source_digits = re.sub(r"\D", "", allowed_sources_text)
-    for phone_cand in re.findall(r"\b0\d{3,4}[\s/\-]?\d{3,8}\b", cleaned):
-        digits = re.sub(r"\D", "", phone_cand)
-        # Bekannte Notruf-/Hotline-Nummern aus dem Safety-Guard ausnehmen
-        if digits in ("08001110111", "08001110222", "0512115454", "05121696050", "051213097371", "051216971418"):
-            continue
-        if len(digits) >= 6 and digits not in source_digits:
-            cleaned = cleaned.replace(phone_cand, "die Nummer der AWO-Beratungsstelle")
-
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
@@ -455,7 +741,7 @@ async def generate_edge_tts_base64(text: str, lang: str, speed_pct: int = -12) -
 
 
 # =====================================================================
-# 5. RAM-SESSION-GEDÄCHTNIS (60s TTL) & OPTIONALER QR-KARTEN-SPEICHER
+# 7. SESSION-GEDÄCHTNIS, QR-SPEICHER & LOGGING
 # =====================================================================
 
 _SESSIONS: Dict[str, Tuple[float, List[Dict[str, str]]]] = {}
@@ -465,7 +751,7 @@ _CONTACT_CARDS: Dict[str, Tuple[float, Dict[str, str]]] = {}
 def get_session_history(session_id: str) -> List[Dict[str, str]]:
     now = time.time()
     entry = _SESSIONS.get(session_id)
-    if not entry or (now - entry[0]) > 60.0:
+    if not entry or (now - entry[0]) > 90.0:
         _SESSIONS.pop(session_id, None)
         return []
     return list(entry[1])
@@ -475,7 +761,7 @@ def append_session_turn(session_id: str, user_text: str, bot_text: str) -> None:
     hist = get_session_history(session_id)
     hist.append({"role": "user", "content": user_text})
     hist.append({"role": "assistant", "content": bot_text})
-    _SESSIONS[session_id] = (time.time(), hist[-4:])
+    _SESSIONS[session_id] = (time.time(), hist[-6:])
 
 
 def register_short_qr_card(card: Optional[Dict[str, str]]) -> Optional[str]:
@@ -489,39 +775,59 @@ def register_short_qr_card(card: Optional[Dict[str, str]]) -> Optional[str]:
     return f"{PUBLIC_BASE_URL.upper()}/C/{code}"
 
 
+def append_interaction_log(entry: Dict[str, Any]) -> None:
+    try:
+        with open(INTERACTION_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
 # =====================================================================
-# 6. FASTAPI APP & ENDPUNKTE
+# 8. FASTAPI APP, INSTANZEN & ENDPUNKTE
 # =====================================================================
 
 app = FastAPI(
-    title="HOMIE Robot Runtime (Groq + Offline Hybrid-RAG)",
-    version="2.1.0",
+    title="HOMIE Production Server (Mistral Tool-Calling + Live-ETL)",
+    version="3.0.0",
 )
-store = OfflineHybridStore(BUNDLE_PATH)
+
+store = LiveHybridStore()
+quality_pipeline = QualityGatePipeline()
+doc_extractor = DocumentExtractor()
+doc_transformer = DocumentTransformer()
 
 
-def verify_api_key(x_api_key: str = Header(default="")) -> None:
+def verify_robot_key(x_api_key: str = Header(default="")) -> None:
     if x_api_key != ROBOT_API_KEY:
-        raise HTTPException(status_code=401, detail="Ungültiger oder fehlender X-API-Key.")
+        raise HTTPException(status_code=401, detail="Ungültiger X-API-Key.")
+
+
+def verify_admin_key(x_admin_key: str = Header(default="")) -> None:
+    if x_admin_key != ADMIN_API_KEY:
+        raise HTTPException(status_code=401, detail="Ungültiger X-Admin-Key.")
 
 
 class TextTestRequest(BaseModel):
     text: str
-    session_id: str = "test-laptop-01"
+    session_id: str = "admin-ui-01"
     language_override: Optional[str] = None
 
 
 class RobotConverseResponse(BaseModel):
     transcript: str
-    search_query_de: str = ""
     language: str
-    response_mode: str = "rag_sources"  # "rag_sources", "general_or_fallback", "safety_guard", "empty"
+    response_mode: str  # "rag_database", "internet_fallback", "smalltalk", "safety_guard"
+    used_internet: bool = False
     best_score: float = 0.0
+    tools_called: List[str] = Field(default_factory=list)
+    sources_used: List[Dict[str, Any]] = Field(default_factory=list)
     answer_text: str
-    tts_mode: str  # "acapela" (Navel Lip-Sync) oder "audio" (edge-tts MP3 Base64)
+    tts_mode: str  # "acapela" oder "audio"
     acapela_text: Optional[str] = None
     audio_base64: Optional[str] = None
-    emotion: str = "happy"
+    emotion: str = "happy"   # happy, neutral, sad
+    gesture: str = "explain" # welcome, nod, explain, empathy, idle
     is_sensitive_topic: bool = False
     short_qr_url: Optional[str] = None
     latency_ms: float = 0.0
@@ -529,12 +835,15 @@ class RobotConverseResponse(BaseModel):
 
 @app.get("/health")
 async def health():
+    cfg = load_runtime_config()
     return {
         "status": "healthy",
         "chunks_loaded": len(store.chunks),
-        "groq_key_set": bool(GROQ_API_KEY and GROQ_API_KEY != "gsk_hier_deinen_key_einfuegen"),
-        "stt_model": GROQ_STT_MODEL,
-        "chat_model": GROQ_CHAT_MODEL,
+        "documents_loaded": len(store.get_inventory()),
+        "mistral_key_set": bool(MISTRAL_API_KEY),
+        "chat_model": cfg.mistral_chat_model,
+        "score_threshold": cfg.score_threshold,
+        "web_fallback_enabled": cfg.enable_web_fallback,
         "acapela_langs": sorted(NAVEL_ACAPELA_LANGS),
     }
 
@@ -559,218 +868,443 @@ async def show_contact_card(code: str):
     )
 
 
-async def _process_dialogue_turn(
+# ---------------------------------------------------------------------
+# KERNLOGIK: MISTRAL TOOL-CALLING AGENT
+# ---------------------------------------------------------------------
+
+async def _run_mistral_agent_turn(
     transcript: str, lang: str, session_id: str, t0: float
 ) -> RobotConverseResponse:
-    print(f"\n🎙️ [SERVER-EINGANG | {lang.upper()}] Gesagt: \"{transcript}\"", flush=True)
+    cfg = load_runtime_config()
+    print(f"\n🎙️ [EINGANG | {lang.upper()}] \"{transcript}\"", flush=True)
 
     if not transcript.strip():
         return RobotConverseResponse(
-            transcript="",
-            language=lang,
-            response_mode="empty",
-            answer_text="",
-            tts_mode="acapela",
-            emotion="neutral",
+            transcript="", language=lang, response_mode="empty", answer_text="",
+            tts_mode="acapela", emotion="neutral", gesture="idle",
             latency_ms=round((time.perf_counter() - t0) * 1000, 1),
         )
 
-    # 1. Deterministischer Safety- & Krisen-Check VOR der Suche
+    # 1. Deterministischer Safety-Guard VOR dem LLM
     crisis_hit, addiction_note = check_safety_guard(transcript, lang)
     if crisis_hit is not None:
         _SESSIONS.pop(session_id, None)
         qr_url = register_short_qr_card(crisis_hit.get("card"))
-        print("🛡️ [SAFETY-GUARD] Krisen-/Schutz-Intervention ausgelöst.", flush=True)
-        return await _build_tts_response(
-            transcript=transcript,
-            search_query_de="[SAFETY-GUARD]",
-            lang=lang,
-            response_mode="safety_guard",
-            best_score=1.0,
-            answer_text=crisis_hit["answer_text"],
-            emotion=crisis_hit["emotion"],
-            is_sensitive=crisis_hit["is_sensitive_topic"],
-            qr_url=qr_url,
-            t0=t0,
+        res = await _build_tts_response(
+            transcript=transcript, lang=lang, response_mode="safety_guard",
+            used_internet=False, best_score=1.0, tools_called=["safety_guard"],
+            sources_used=[], answer_text=crisis_hit["answer_text"],
+            emotion=crisis_hit["emotion"], gesture=crisis_hit["gesture"],
+            is_sensitive=True, qr_url=qr_url, cfg=cfg, t0=t0,
         )
+        _log_turn(session_id, res)
+        return res
 
-    # 2. Cross-Lingual Query-Brücke (nur bei Nicht-Deutsch)
-    search_query_de = await translate_query_to_german(transcript, lang)
-    is_sensitive = any(kw in search_query_de.lower() for kw in SENSITIVE_TOPICS)
-
-    # 3. Offline-Hybrid-Retrieval (Wort-BM25 + Zeichen-4-Gramm-BM25)
-    hits, best_score = store.search(search_query_de, top_k=3)
-    has_strong_sources = bool(hits and best_score >= SCORE_THRESHOLD)
-    response_mode = "rag_sources" if has_strong_sources else "general_or_fallback"
-
+    is_sensitive = any(kw in transcript.lower() for kw in SENSITIVE_TOPICS)
     lang_name = LANGUAGE_NAMES.get(lang, "Deutsch")
-    history = get_session_history(session_id)
-    allowed_sources_text = ""
+    level_hint = {
+        "easy": "Nutze Leichte Sprache: sehr kurze Hauptsätze, ein Gedanke pro Satz, keine Fremdwörter.",
+        "simple": "Nutze klare, einfache Alltagssprache ohne Behördendeutsch.",
+        "standard": "Nutze höfliche, klare Standardsprache.",
+    }.get(cfg.language_level, "Nutze klare, einfache Alltagssprache.")
 
-    if has_strong_sources:
-        context_blocks = []
-        for i, h in enumerate(hits, start=1):
-            ch = h["chunk"]
-            m = ch["metadata"]
-            block = (
-                f"[QUELLE {i}: {m.get('title')} | Einrichtung: {m.get('facility_name') or m.get('publisher')} | "
-                f"Adresse: {m.get('address') or 'siehe Text'} | Tel: {m.get('phone') or 'siehe Text'} | "
-                f"Zeiten: {m.get('opening_hours') or 'siehe Text'}]\n{ch.get('text_raw')}"
+    system_prompt = (
+        "Du bist HOMIE, ein herzlicher, wertschätzender sozialer Roboter der AWO für Pflege- und Versorgungsberatung in Hildesheim.\n"
+        "DEIN WERKZEUG-WORKFLOW (STRIKT EINHALTEN):\n"
+        "1. PRIMÄR EIGENE DATENBANK: Bei jeder Frage zu Pflege, Versorgung, Beratung, Einrichtungen, Kontakten oder Angeboten "
+        "in Hildesheim rufe IMMER ZUERST 'search_hildesheim_knowledge' (mit deutscher Suchanfrage) auf.\n"
+        "2. INTERNET-FALLBACK NUR BEI BEDARF: Nur wenn 'search_hildesheim_knowledge' 'passed_threshold: false' liefert oder "
+        "die gesuchte Information nicht in den gefundenen Chunks steht, darfst du 'search_and_fetch_web' aufrufen.\n"
+        "3. TRANSPARENZ-PFLICHT BEI INTERNET: Wenn deine Antwort auf 'search_and_fetch_web' basiert, MUSST du der Person klar sagen, "
+        "dass diese Information aus dem Internet stammt (und nicht aus deiner geprüften AWO-Datenbank)!\n"
+        "4. SMALLTALK & ALLGEMEINWISSEN: Begrüßungen ('Hallo', 'Wie geht es dir?') oder simples Allgemeinwissen darfst du direkt "
+        "und herzlich beantworten, ohne erst ein Tool zu starten.\n"
+        "5. GESPROCHENE SPRACHE & ROGERS/MI-TONALITÄT:\n"
+        f"   - {level_hint}\n"
+        f"   - Maximal {cfg.max_sentences} kurze, gut vorlesbare Sätze. Keine Aufzählungszeichen, Sternchen oder URLs.\n"
+        "   - Begegnung auf Augenhöhe, empathisch und ermutigend (Carl Rogers / Motivational Interviewing).\n"
+        f"   - Antworte vollständig und natürlich in der Sprache: {lang_name}.\n"
+        "6. ROBOTER-STEUERUNG: Hänge ganz ans Ende deiner Antwort genau ein Steuer-Tag im Format [ROBOT:emotion|gesture] an.\n"
+        "   - emotion: happy, neutral oder sad\n"
+        "   - gesture: welcome (Begrüßung), nod (Bestätigung/Zuhören), explain (Erklären), empathy (Mitgefühl), idle (ruhig)\n"
+        f"{cfg.custom_system_hint}"
+    )
+
+    messages: List[Dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+    messages.extend(get_session_history(session_id))
+    messages.append({"role": "user", "content": transcript})
+
+    tools = _build_mistral_tools(enable_web=cfg.enable_web_fallback)
+    tools_called: List[str] = []
+    sources_used: List[Dict[str, Any]] = []
+    best_score = 0.0
+    used_internet = False
+    rag_passed = False
+    top_qr_card: Optional[Dict[str, str]] = None
+    final_raw_text = ""
+
+    async with httpx.AsyncClient(timeout=45.0) as client:
+        for _step in range(4):
+            resp = await _mistral_post(
+                client,
+                "chat/completions",
+                json={
+                    "model": cfg.mistral_chat_model,
+                    "messages": messages,
+                    "tools": tools,
+                    "tool_choice": "auto",
+                    "temperature": 0.15,
+                    "max_tokens": 500,
+                },
             )
-            context_blocks.append(block)
-        allowed_sources_text = "\n\n".join(context_blocks)
+            if resp.status_code >= 400:
+                raise HTTPException(status_code=502, detail=f"Mistral Chat Fehler ({resp.status_code}): {resp.text[:250]}")
 
-        system_prompt = (
-            "Du bist HOMIE, ein herzlicher, wertschätzender Sprach-Roboter für Pflege- und Versorgungsberatung in Hildesheim (AWO).\n"
-            "ANTWORT-HIERARCHIE:\n"
-            "1. STARKER QUELLENBEZUG (HÖCHSTE PRIORITÄT): Für alle Fragen zu Pflege, Versorgung, Beratungsstellen, "
-            "Angeboten, Adressen, Telefonnummern, Öffnungszeiten oder Terminen in Hildesheim nutze AUSSCHLIESSLICH "
-            "die untenstehenden QUELLEN. Erfinde NIEMALS Telefonnummern, Adressen, Uhrzeiten oder lokale Angebote! "
-            "Wenn eine konkrete lokale Beratungs- oder Kontaktfrage nicht in den Quellen steht, sage ehrlich, dass du "
-            "dazu keine gesicherte Information in deinen Unterlagen hast, und verweise freundlich an die AWO-Beratungsstelle in Hildesheim.\n"
-            "2. SMALLTALK & ALLGEMEINWISSEN: Wenn die Person dich nur begrüßt, fragt wie es dir geht, wer du bist oder "
-            "eine harmlose allgemeine Wissensfrage stellt (z. B. Geografie, wo Hildesheim in Deutschland liegt, wie viele "
-            "Bundesländer Deutschland hat), darfst du freundlich, kurz und sachlich richtig antworten.\n"
-            "3. GESPROCHENE SPRACHE & TONALITÄT: Maximal 3 bis 4 kurze, leicht verständliche Sätze. Keine Aufzählungen, "
-            "Sternchen oder URLs. Kommuniziere empathisch und auf Augenhöhe (Carl Rogers).\n"
-            f"4. SPRACHE: Antworte vollständig und natürlich in der Sprache: {lang_name}."
-        )
-        user_turn = (
-            f"GEFUNDENE QUELLEN AUS DER HILDESHEIM-DATENBANK:\n{allowed_sources_text}\n\n"
-            f"GESPROCHENE FRAGE: {transcript}\n(Deutsche Bedeutung: {search_query_de})"
-        )
-    else:
-        # Keine passenden Hildesheim-Dokumente gefunden -> Smalltalk/Allgemeinwissen erlauben, lokale Fakten aber strikt blocken!
-        system_prompt = (
-            "Du bist HOMIE, ein herzlicher, wertschätzender Sprach-Roboter der AWO für Pflege- und Versorgungsberatung in Hildesheim.\n"
-            "Zu dieser Frage wurden KEINE passenden Dokumente in deiner Hildesheimer Datenbank gefunden. Wende streng folgende Regel an:\n"
-            "1. SMALLTALK & HARMLOSES ALLGEMEINWISSEN: Wenn es sich um eine Begrüßung, Smalltalk (z. B. 'Wie geht es dir?', 'Wer bist du?') "
-            "oder eine harmlose allgemeine Wissensfrage handelt (z. B. 'Wo liegt Hildesheim in Deutschland?', 'Wie viele Bundesländer hat Deutschland?'), "
-            "antworte freundlich, kurz (maximal 2 bis 3 einfache Sätze) und korrekt.\n"
-            "2. LOKALE BERATUNG / PFLEGE / KONTAKTE (STRIKTER SCHUTZ): Wenn nach konkreten Pflegeangeboten, Beratungsstellen, "
-            "Telefonnummern, Adressen, Öffnungszeiten, Veranstaltungen, Buslinien oder medizinischer/rechtlicher Hilfe gefragt wird, "
-            "ERFINDE NICHTS! Sage freundlich, dass du dazu leider keine gesicherte Information in deinen Unterlagen hast, "
-            "und verweise direkt an die persönliche AWO-Beratungsstelle in Hildesheim.\n"
-            "3. FORMAT: Gut vorlesbare, leicht verständliche Sprache ohne Aufzählungen, Sternchen oder Links.\n"
-            f"4. SPRACHE: Antworte vollständig und natürlich in der Sprache: {lang_name}."
-        )
-        user_turn = f"GESPROCHENE FRAGE: {transcript}\n(Deutsche Bedeutung: {search_query_de})"
+            msg = resp.json()["choices"][0]["message"]
+            tool_calls = msg.get("tool_calls") or []
 
-    raw_answer = await groq_chat(system_prompt, history + [{"role": "user", "content": user_turn}])
-    answer = _apply_post_filters(raw_answer, lang, allowed_sources_text=allowed_sources_text)
-    if addiction_note and lang == "de":
-        answer = f"{answer} {addiction_note}"
+            if not tool_calls:
+                content = msg.get("content") or ""
+                if isinstance(content, list):
+                    content = " ".join(str(p.get("text", "")) for p in content if isinstance(p, dict))
+                final_raw_text = str(content).strip()
+                break
 
-    append_session_turn(session_id, transcript, answer)
-
-    qr_url = None
-    if has_strong_sources:
-        top_meta = hits[0]["chunk"]["metadata"]
-        if top_meta.get("phone") or top_meta.get("address"):
-            qr_url = register_short_qr_card(
+            # Assistant-Nachricht mit Tool-Calls an Historie anfügen
+            messages.append(
                 {
-                    "title": str(top_meta.get("facility_name") or top_meta.get("title") or "Beratungsstelle"),
-                    "phone": str(top_meta.get("phone") or ""),
-                    "address": str(top_meta.get("address") or ""),
-                    "note": f"Sprechzeiten: {top_meta.get('opening_hours') or 'siehe Quelle'}",
+                    "role": "assistant",
+                    "content": msg.get("content") or "",
+                    "tool_calls": tool_calls,
                 }
             )
 
-    print(
-        f"🤖 [SERVER-AUSGANG | Modus={response_mode} | Score={best_score:.2f}] Antwort: \"{answer}\"",
-        flush=True,
-    )
+            # Alle angeforderten Tools ausführen
+            for tc in tool_calls:
+                tc_id = tc["id"]
+                fn_name = tc["function"]["name"]
+                raw_args = tc["function"].get("arguments", "{}")
+                try:
+                    args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+                except Exception:
+                    args = {}
 
-    return await _build_tts_response(
-        transcript=transcript,
-        search_query_de=search_query_de,
-        lang=lang,
-        response_mode=response_mode,
-        best_score=best_score,
-        answer_text=answer,
-        emotion="neutral" if is_sensitive else "happy",
-        is_sensitive=is_sensitive,
-        qr_url=qr_url,
-        t0=t0,
+                tools_called.append(f"{fn_name}({json.dumps(args, ensure_ascii=False)[:80]})")
+                print(f"🛠️ [TOOL-CALL] {fn_name} -> {args}", flush=True)
+
+                if fn_name == "search_hildesheim_knowledge":
+                    hits, score = store.search(
+                        german_query=str(args.get("german_query") or transcript),
+                        top_k=4,
+                        district=args.get("district"),
+                        barrier_free_only=bool(args.get("barrier_free_only", False)),
+                        service_language=args.get("service_language"),
+                    )
+                    best_score = max(best_score, score)
+                    passed = bool(hits and score >= cfg.score_threshold)
+                    if passed:
+                        rag_passed = True
+                    formatted_hits = []
+                    for h in hits:
+                        ch = h["chunk"]
+                        m = ch.get("metadata", {})
+                        formatted_hits.append(
+                            {
+                                "score": h["score"],
+                                "title": m.get("title"),
+                                "publisher": m.get("publisher"),
+                                "district": m.get("district"),
+                                "phone": m.get("phone"),
+                                "address": m.get("address"),
+                                "opening_hours": m.get("opening_hours"),
+                                "text": ch.get("text_raw", "")[:900],
+                            }
+                        )
+                    sources_used = formatted_hits[:3]
+                    if passed and formatted_hits and (formatted_hits[0].get("phone") or formatted_hits[0].get("address")):
+                        top_qr_card = {
+                            "title": str(formatted_hits[0].get("title") or "Beratungsstelle Hildesheim"),
+                            "phone": str(formatted_hits[0].get("phone") or ""),
+                            "address": str(formatted_hits[0].get("address") or ""),
+                            "note": f"Sprechzeiten: {formatted_hits[0].get('opening_hours') or 'siehe Quelle'}",
+                        }
+                    tool_result: Any = {
+                        "passed_threshold": passed,
+                        "best_score": score,
+                        "threshold": cfg.score_threshold,
+                        "web_fallback_allowed": (not passed) and cfg.enable_web_fallback,
+                        "results": formatted_hits if passed else [],
+                    }
+
+                elif fn_name == "list_hildesheim_facilities":
+                    inv = store.get_inventory()
+                    cat = str(args.get("category") or "").lower()
+                    dist = str(args.get("district") or "").lower()
+                    bf = bool(args.get("barrier_free_only", False))
+                    filtered = [
+                        d for d in inv
+                        if (not cat or cat in str(d.get("category", "")).lower() or cat in str(d.get("title", "")).lower())
+                        and (not dist or dist in str(d.get("district", "")).lower())
+                        and (not bf or d.get("barrier_free"))
+                    ]
+                    tool_result = {"count": len(filtered), "facilities": filtered[:12]}
+
+                elif fn_name == "get_current_datetime":
+                    now_de = datetime.now(ZoneInfo("Europe/Berlin"))
+                    weekdays = ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"]
+                    tool_result = {
+                        "date": now_de.strftime("%Y-%m-%d"),
+                        "weekday": weekdays[now_de.weekday()],
+                        "time": now_de.strftime("%H:%M Uhr"),
+                        "location": "Hildesheim, Deutschland",
+                    }
+
+                elif fn_name == "search_and_fetch_web":
+                    if not cfg.enable_web_fallback:
+                        tool_result = {"error": "Internetsuche ist aktuell in der Konfiguration deaktiviert."}
+                    else:
+                        used_internet = True
+                        tool_result = await tool_search_and_fetch_web(
+                            query=str(args.get("query") or transcript),
+                            direct_url=args.get("direct_url"),
+                        )
+                else:
+                    tool_result = {"error": f"Unbekanntes Tool: {fn_name}"}
+
+                messages.append(
+                    {
+                        "role": "tool",
+                        "name": fn_name,
+                        "tool_call_id": tc_id,
+                        "content": json.dumps(tool_result, ensure_ascii=False),
+                    }
+                )
+
+    clean_raw, emotion, gesture = _extract_robot_tags(final_raw_text)
+    answer = _apply_post_filters(clean_raw, lang)
+    if addiction_note and lang == "de":
+        answer = f"{answer} {addiction_note}"
+
+    if used_internet:
+        response_mode = "internet_fallback"
+    elif rag_passed:
+        response_mode = "rag_database"
+    else:
+        response_mode = "smalltalk"
+
+    append_session_turn(session_id, transcript, answer)
+    qr_url = register_short_qr_card(top_qr_card)
+
+    res = await _build_tts_response(
+        transcript=transcript, lang=lang, response_mode=response_mode,
+        used_internet=used_internet, best_score=best_score, tools_called=tools_called,
+        sources_used=sources_used, answer_text=answer, emotion="neutral" if is_sensitive else emotion,
+        gesture=gesture, is_sensitive=is_sensitive, qr_url=qr_url, cfg=cfg, t0=t0,
     )
+    _log_turn(session_id, res)
+    return res
 
 
 async def _build_tts_response(
-    transcript: str,
-    search_query_de: str,
-    lang: str,
-    response_mode: str,
-    best_score: float,
-    answer_text: str,
-    emotion: str,
-    is_sensitive: bool,
-    qr_url: Optional[str],
-    t0: float,
+    transcript: str, lang: str, response_mode: str, used_internet: bool,
+    best_score: float, tools_called: List[str], sources_used: List[Dict[str, Any]],
+    answer_text: str, emotion: str, gesture: str, is_sensitive: bool,
+    qr_url: Optional[str], cfg: RuntimeConfig, t0: float,
 ) -> RobotConverseResponse:
     if lang in NAVEL_ACAPELA_LANGS and lang in ACAPELA_LANG_TAGS:
         tag = ACAPELA_LANG_TAGS[lang]
         return RobotConverseResponse(
-            transcript=transcript,
-            search_query_de=search_query_de,
-            language=lang,
-            response_mode=response_mode,
-            best_score=best_score,
-            answer_text=answer_text,
-            tts_mode="acapela",
-            acapela_text=f"<lang,{tag}><rspd,85>{answer_text}",
-            audio_base64=None,
-            emotion=emotion,
-            is_sensitive_topic=is_sensitive,
-            short_qr_url=qr_url,
+            transcript=transcript, language=lang, response_mode=response_mode,
+            used_internet=used_internet, best_score=best_score, tools_called=tools_called,
+            sources_used=sources_used, answer_text=answer_text, tts_mode="acapela",
+            acapela_text=f"<lang,{tag}><rspd,{cfg.tts_speed_acapela}>{answer_text}",
+            audio_base64=None, emotion=emotion, gesture=gesture,
+            is_sensitive_topic=is_sensitive, short_qr_url=qr_url,
             latency_ms=round((time.perf_counter() - t0) * 1000, 1),
         )
 
-    audio_b64 = await generate_edge_tts_base64(answer_text, lang)
+    audio_b64 = await generate_edge_tts_base64(answer_text, lang, speed_pct=cfg.tts_speed_edge_pct)
     return RobotConverseResponse(
-        transcript=transcript,
-        search_query_de=search_query_de,
-        language=lang,
-        response_mode=response_mode,
-        best_score=best_score,
-        answer_text=answer_text,
-        tts_mode="audio",
-        acapela_text=None,
-        audio_base64=audio_b64,
-        emotion=emotion,
-        is_sensitive_topic=is_sensitive,
-        short_qr_url=qr_url,
+        transcript=transcript, language=lang, response_mode=response_mode,
+        used_internet=used_internet, best_score=best_score, tools_called=tools_called,
+        sources_used=sources_used, answer_text=answer_text, tts_mode="audio",
+        acapela_text=None, audio_base64=audio_b64, emotion=emotion, gesture=gesture,
+        is_sensitive_topic=is_sensitive, short_qr_url=qr_url,
         latency_ms=round((time.perf_counter() - t0) * 1000, 1),
     )
 
 
-@app.post(
-    "/api/v1/robot/converse",
-    response_model=RobotConverseResponse,
-    dependencies=[Depends(verify_api_key)],
-)
+def _log_turn(session_id: str, res: RobotConverseResponse) -> None:
+    print(
+        f"🤖 [AUSGANG | {res.response_mode} | Score={res.best_score:.2f} | Mimik={res.emotion}/{res.gesture} | {res.latency_ms}ms] {res.answer_text}",
+        flush=True,
+    )
+    append_interaction_log(
+        {
+            "timestamp": datetime.now(ZoneInfo("Europe/Berlin")).strftime("%Y-%m-%d %H:%M:%S"),
+            "session_id": session_id,
+            "lang": res.language,
+            "mode": res.response_mode,
+            "used_internet": res.used_internet,
+            "best_score": res.best_score,
+            "tools": res.tools_called,
+            "emotion": res.emotion,
+            "gesture": res.gesture,
+            "latency_ms": res.latency_ms,
+            "transcript": res.transcript,
+            "answer": res.answer_text,
+        }
+    )
+
+
+# ---------------------------------------------------------------------
+# ROBOTER VOICE- & TEXT-ENDPUNKTE
+# ---------------------------------------------------------------------
+
+@app.post("/api/v1/robot/converse", response_model=RobotConverseResponse, dependencies=[Depends(verify_robot_key)])
 async def robot_converse(
-    audio_file: UploadFile = File(..., description="Aufgenommene WAV-Datei vom Navel-Mikrofon (odas_1)"),
+    audio_file: UploadFile = File(...),
     session_id: str = Form(default="navel-hildesheim-01"),
     language_override: Optional[str] = Form(default=None),
 ) -> RobotConverseResponse:
     t0 = time.perf_counter()
     audio_bytes = await audio_file.read()
     if len(audio_bytes) < 1000:
-        raise HTTPException(status_code=400, detail="Audiodatei zu kurz oder leer.")
-
-    transcript, detected_lang = await groq_transcribe(
-        audio_bytes, audio_file.filename or "speech.wav"
-    )
+        raise HTTPException(status_code=400, detail="Audiodatei zu kurz.")
+    transcript, detected_lang = await mistral_transcribe(audio_bytes, audio_file.filename or "speech.wav")
     lang = language_override.strip().lower() if language_override else detected_lang
-    return await _process_dialogue_turn(transcript, lang, session_id, t0)
+    return await _run_mistral_agent_turn(transcript, lang, session_id, t0)
 
 
-@app.post(
-    "/api/v1/robot/converse-text",
-    response_model=RobotConverseResponse,
-    dependencies=[Depends(verify_api_key)],
-)
+@app.post("/api/v1/robot/converse-text", response_model=RobotConverseResponse, dependencies=[Depends(verify_robot_key)])
 async def robot_converse_text(req: TextTestRequest) -> RobotConverseResponse:
     t0 = time.perf_counter()
     lang = req.language_override.strip().lower() if req.language_override else _normalize_lang("", req.text)
-    return await _process_dialogue_turn(req.text, lang, req.session_id, t0)
+    return await _run_mistral_agent_turn(req.text, lang, req.session_id, t0)
+
+
+# ---------------------------------------------------------------------
+# ADMIN-ENDPUNKTE (Für die Gradio-UI: Quality-Gate, ETL, Config, Logs)
+# ---------------------------------------------------------------------
+
+def _existing_hashes() -> List[str]:
+    hashes = []
+    for ch in store.chunks:
+        h = ch.get("metadata", {}).get("content_hash_sha256")
+        if h and h not in hashes:
+            hashes.append(h)
+    return hashes
+
+
+async def _run_local_quality_and_etl(
+    raw_text: str, title: str, source_path_or_url: str,
+    publisher: Optional[str], doc_date: Optional[date], valid_until: Optional[date],
+    use_llm_enrichment: bool, crawled_sub_urls: Optional[List[str]] = None,
+) -> ETLProcessResponse:
+    req = QualityInspectionRequest(
+        raw_text=raw_text, title=title, source_url_or_path=source_path_or_url,
+        publisher=publisher, document_date=doc_date, valid_until=valid_until,
+        existing_hashes=_existing_hashes(),
+    )
+    report = quality_pipeline.inspect_document(req)
+    if not report.approved_for_ingestion:
+        q_file = QUARANTINE_DIR / f"{report.audit_id}_REJECTED.json"
+        q_file.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+        return ETLProcessResponse(
+            success=False,
+            status_message=f"Blockiert durch Quality-Gate: {'; '.join(report.blocking_reasons)}",
+            audit_report=report, quarantine_path=str(q_file), chunks=[],
+            crawled_sub_urls=crawled_sub_urls or [],
+        )
+
+    cleaned_text, glossary_notes, glossary_kw = doc_transformer.clean_and_standardize_text(report.sanitized_text)
+    meta = report.extracted_metadata
+    for kw in glossary_kw:
+        if kw not in meta.multilingual_keywords:
+            meta.multilingual_keywords.append(kw)
+    meta = await doc_transformer.enrich_metadata(cleaned_text, meta, use_llm=use_llm_enrichment)
+    report.extracted_metadata = meta
+
+    chunks = doc_transformer.create_semantic_chunks(cleaned_text, meta, glossary_notes)
+    out_path = PROCESSED_CHUNKS_DIR / f"{meta.doc_id}.json"
+    out_path.write_text(
+        json.dumps([c.model_dump(mode="json") for c in chunks], indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    # Sofortiger Live-Hot-Reload für den Roboter!
+    total = store.reload()
+    return ETLProcessResponse(
+        success=True,
+        status_message=f"Freigegeben & sofort live für Navel! {len(chunks)} Chunks erzeugt (Gesamt: {total}).",
+        audit_report=report, chunks=chunks, crawled_sub_urls=crawled_sub_urls or [],
+    )
+
+
+@app.post("/api/v1/admin/ingest-file", response_model=ETLProcessResponse, dependencies=[Depends(verify_admin_key)])
+async def admin_ingest_file(
+    file: UploadFile = File(...),
+    publisher: Optional[str] = Form(default=None),
+    valid_until: Optional[date] = Form(default=None),
+    use_llm_enrichment: bool = Form(default=True),
+) -> ETLProcessResponse:
+    safe_name = Path(file.filename or "upload.txt").name
+    saved_path = RAW_INBOX_DIR / safe_name
+    with open(saved_path, "wb") as buf:
+        shutil.copyfileobj(file.file, buf)
+    raw_text, doc_date, title, auto_pub, auto_valid = doc_extractor.extract_from_file(saved_path)
+    return await _run_local_quality_and_etl(
+        raw_text=raw_text, title=title, source_path_or_url=str(saved_path),
+        publisher=(publisher.strip() if publisher and publisher.strip() else auto_pub),
+        doc_date=doc_date, valid_until=(valid_until or auto_valid),
+        use_llm_enrichment=use_llm_enrichment,
+    )
+
+
+@app.post("/api/v1/admin/ingest-url", response_model=ETLProcessResponse, dependencies=[Depends(verify_admin_key)])
+async def admin_ingest_url(req: ScrapeUrlRequest) -> ETLProcessResponse:
+    scraped_text, page_title, sub_urls, auto_pub, auto_valid = await doc_extractor.scrape_url_with_depth(
+        start_url=req.url, follow_depth_1=req.follow_links_depth_1
+    )
+    eff_pub = req.publisher.strip() if (req.publisher and req.publisher.strip()) else auto_pub
+    return await _run_local_quality_and_etl(
+        raw_text=scraped_text, title=page_title, source_path_or_url=req.url,
+        publisher=eff_pub, doc_date=date.today(), valid_until=(req.valid_until or auto_valid),
+        use_llm_enrichment=req.use_llm_enrichment, crawled_sub_urls=sub_urls,
+    )
+
+
+@app.get("/api/v1/admin/inventory", dependencies=[Depends(verify_admin_key)])
+async def admin_inventory():
+    return {"total_chunks": len(store.chunks), "documents": store.get_inventory()}
+
+
+@app.post("/api/v1/admin/reload-db", dependencies=[Depends(verify_admin_key)])
+async def admin_reload_db():
+    total = store.reload()
+    return {"success": True, "total_chunks": total}
+
+
+@app.get("/api/v1/admin/config", response_model=RuntimeConfig, dependencies=[Depends(verify_admin_key)])
+async def admin_get_config():
+    return load_runtime_config()
+
+
+@app.post("/api/v1/admin/config", response_model=RuntimeConfig, dependencies=[Depends(verify_admin_key)])
+async def admin_set_config(cfg: RuntimeConfig):
+    save_runtime_config(cfg)
+    return cfg
+
+
+@app.get("/api/v1/admin/logs", dependencies=[Depends(verify_admin_key)])
+async def admin_get_logs(limit: int = 40):
+    if not INTERACTION_LOG_PATH.exists():
+        return {"logs": []}
+    lines = INTERACTION_LOG_PATH.read_text(encoding="utf-8").splitlines()
+    parsed = []
+    for line in reversed(lines[-limit:]):
+        try:
+            parsed.append(json.loads(line))
+        except Exception:
+            continue
+    return {"logs": parsed}

@@ -200,12 +200,60 @@ def play_mp3_blocking(mp3_bytes: bytes) -> None:
         tmp_path.unlink(missing_ok=True)
 
 
+async def look_at_nearest_person(robot: Any, simulate: bool) -> None:
+    """Sucht kurz nach einer Person vor Navel und stellt Blickkontakt her."""
+    if simulate or robot is None:
+        return
+    try:
+        perc = await asyncio.wait_for(robot.next_frame(timeout=0.4), timeout=0.5)
+        persons = getattr(perc, "persons", None) or []
+        if persons:
+            uid = getattr(persons[0], "uid", None)
+            if uid is not None:
+                await _maybe_await(robot.look_at_person(uid, head=0.65))
+    except Exception:
+        pass
+
+
+async def perform_robot_gesture(robot: Any, gesture: str, simulate: bool) -> None:
+    """Steuert Arm-Gestik (rotate_arms) und sanftes Kopfnicken/-neigen (head_overlay)."""
+    if simulate or robot is None:
+        print(f"🤲 [SIMULATION Gestik] -> {gesture}", flush=True)
+        return
+    try:
+        if gesture == "welcome":
+            await _maybe_await(robot.rotate_arms(45.0, 20.0))
+            await asyncio.sleep(0.5)
+            await _maybe_await(robot.rotate_arms(15.0, 15.0))
+        elif gesture == "explain":
+            await _maybe_await(robot.rotate_arms(25.0, 25.0))
+        elif gesture == "empathy":
+            await _maybe_await(robot.rotate_arms(10.0, 10.0))
+            try:
+                import navel  # type: ignore[import-not-found]
+                await _maybe_await(robot.head_overlay(navel.Bryan(0.0, 0.08, 0.12)))
+            except Exception:
+                pass
+        elif gesture == "nod":
+            try:
+                import navel  # type: ignore[import-not-found]
+                await _maybe_await(robot.head_overlay(navel.Bryan(0.0, 0.15, 0.0)))
+                await asyncio.sleep(0.25)
+                await _maybe_await(robot.head_overlay(navel.Bryan(0.0, 0.0, 0.0)))
+            except Exception:
+                pass
+        else:
+            await _maybe_await(robot.rotate_arms(0.0, 0.0))
+    except Exception as e:
+        print(f"[Warnung Gestik]: {e}", flush=True)
+
+
 async def set_robot_expression(robot: Any, emotion: str, simulate: bool) -> None:
     if simulate or robot is None:
         return
     try:
         if emotion == "happy":
-            await _maybe_await(robot.head_facial_expression(smile=0.55, happy=0.3))
+            await _maybe_await(robot.head_facial_expression(smile=0.6, happy=0.35))
         elif emotion == "sad":
             await _maybe_await(robot.head_facial_expression(sad=0.45, neutral=0.2))
         elif emotion == "thinking":
@@ -219,10 +267,13 @@ async def set_robot_expression(robot: Any, emotion: str, simulate: bool) -> None
 async def speak_response(robot: Any, data: dict, simulate: bool) -> None:
     tts_mode = data.get("tts_mode", "acapela")
     emotion = data.get("emotion", "happy")
+    gesture = data.get("gesture", "explain")
     answer_text = data.get("answer_text", "")
     qr_url = data.get("short_qr_url")
 
+    await look_at_nearest_person(robot, simulate)
     await set_robot_expression(robot, emotion, simulate)
+    await perform_robot_gesture(robot, gesture, simulate)
 
     if qr_url:
         if simulate or robot is None:
@@ -235,18 +286,19 @@ async def speak_response(robot: Any, data: dict, simulate: bool) -> None:
 
     if tts_mode == "acapela" and data.get("acapela_text"):
         if simulate or robot is None:
-            print(f"🗣️ [Acapela + Lip-Sync ({data.get('language')}) | Mimik={emotion}]", flush=True)
+            print(f"🗣️ [Acapela + Lip-Sync ({data.get('language')}) | Mimik={emotion} | Gestik={gesture}]", flush=True)
         else:
             await _maybe_await(robot.say(data["acapela_text"]))
     elif data.get("audio_base64"):
-        print(f"🔊 [Server-Audio ({data.get('language')}) | Mimik={emotion}] Spiele ab...", flush=True)
+        print(f"🔊 [Server-Audio ({data.get('language')}) | Mimik={emotion} | Gestik={gesture}] Spiele ab...", flush=True)
         mp3_bytes = base64.b64decode(data["audio_base64"])
         await asyncio.to_thread(play_mp3_blocking, mp3_bytes)
     else:
         print(f"💬 [Text-Fallback]: {answer_text}", flush=True)
 
+    # Nach dem Sprechen Arme & Kopf entspannt zurück in neutrale Grundhaltung
+    await perform_robot_gesture(robot, "idle", simulate)
     await set_robot_expression(robot, "neutral", simulate)
-
 
 async def conversation_loop(
     robot: Any, server_url: str, api_key: str, session_id: str, simulate: bool

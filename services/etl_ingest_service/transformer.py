@@ -16,10 +16,15 @@ import httpx
 from shared.logger import get_service_logger
 from shared.schemas import DocumentChunk, DocumentMetadata, _flatten_to_optional_str
 
-logger = get_service_logger("etl-transformer")
-
+MISTRAL_API_KEY = os.getenv("MISTRAL_API_KEY", "").strip()
+MISTRAL_ETL_MODEL = os.getenv("MISTRAL_ETL_MODEL", "mistral-small-latest").strip()
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:7b-instruct")
+
+logger = get_service_logger("etl-transformer")
+
+# OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
+# OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:7b-instruct")
 
 
 class DocumentTransformer:
@@ -138,11 +143,11 @@ class DocumentTransformer:
             metadata.public_transit_stop = stop_match.group(1).strip()
 
         if use_llm:
-            metadata = await self._enrich_with_ollama(text, metadata)
+            metadata = await self._enrich_with_llm(text, metadata)
 
         return metadata
 
-    async def _enrich_with_ollama(self, text: str, metadata: DocumentMetadata) -> DocumentMetadata:
+    async def _enrich_with_llm(self, text: str, metadata: DocumentMetadata) -> DocumentMetadata:
         prompt = (
             "Extrahiere aus dem folgenden Quartiers-Dokument (Hildesheim) ausschließlich belegte Fakten als JSON.\n"
             "WICHTIG: Gib für 'publisher', 'facility_name', 'address', 'phone', 'opening_hours' und 'public_transit_stop' "
@@ -151,49 +156,70 @@ class DocumentTransformer:
             '{"publisher": "...", "valid_until": "YYYY-MM-DD", "facility_name": "...", "address": "...", '
             '"phone": "...", "opening_hours": "...", "public_transit_stop": "...", '
             '"multilingual_keywords": ["Begriff DE", "Term EN", "Terim TR", "مصطلح AR", "Термін UK"]}\n\n'
-            f"DOKUMENTTEXT:\n{text[:2500]}"
+            f"DOKUMENTTEXT:\n{text[:2800]}"
         )
+        llm_json: Dict[str, Any] = {}
         try:
-            async with httpx.AsyncClient(timeout=18.0) as client:
-                resp = await client.post(
-                    f"{OLLAMA_BASE_URL}/api/generate",
-                    json={
-                        "model": OLLAMA_MODEL,
-                        "prompt": prompt,
-                        "format": "json",
-                        "stream": False,
-                        "keep_alive": "30m",
-                        "options": {"temperature": 0.0, "num_predict": 250},
-                    },
-                )
-                if resp.status_code == 200:
-                    llm_json = json.loads(resp.json().get("response", "{}"))
-                    llm_pub = _flatten_to_optional_str(llm_json.get("publisher"))
-                    if llm_pub and len(llm_pub) > 3:
-                        if not any(sw in llm_pub.lower() for sw in ["adobe", "indesign", "word", "pdf"]):
-                            if not metadata.publisher or "Quartiers-Dokument" in metadata.publisher or "Webquelle" in metadata.publisher:
-                                metadata.publisher = llm_pub
+            async with httpx.AsyncClient(timeout=25.0) as client:
+                if MISTRAL_API_KEY:
+                    resp = await client.post(
+                        "https://api.mistral.ai/v1/chat/completions",
+                        headers={
+                            "Authorization": f"Bearer {MISTRAL_API_KEY}",
+                            "Content-Type": "application/json",
+                        },
+                        json={
+                            "model": MISTRAL_ETL_MODEL,
+                            "messages": [{"role": "user", "content": prompt}],
+                            "response_format": {"type": "json_object"},
+                            "temperature": 0.0,
+                            "max_tokens": 350,
+                        },
+                    )
+                    if resp.status_code == 200:
+                        raw_content = resp.json()["choices"][0]["message"]["content"]
+                        llm_json = json.loads(raw_content)
+                else:
+                    resp = await client.post(
+                        f"{OLLAMA_BASE_URL}/api/generate",
+                        json={
+                            "model": OLLAMA_MODEL,
+                            "prompt": prompt,
+                            "format": "json",
+                            "stream": False,
+                            "options": {"temperature": 0.0, "num_predict": 250},
+                        },
+                    )
+                    if resp.status_code == 200:
+                        llm_json = json.loads(resp.json().get("response", "{}"))
 
-                    raw_valid = _flatten_to_optional_str(llm_json.get("valid_until"))
-                    if raw_valid and re.match(r"^20\d{2}-\d{2}-\d{2}$", raw_valid):
-                        try:
-                            parsed_v = date.fromisoformat(raw_valid)
-                            if parsed_v >= date.today():
-                                metadata.valid_until = parsed_v
-                        except ValueError:
-                            pass
+            if llm_json:
+                llm_pub = _flatten_to_optional_str(llm_json.get("publisher"))
+                if llm_pub and len(llm_pub) > 3:
+                    if not any(sw in llm_pub.lower() for sw in ["adobe", "indesign", "word", "pdf"]):
+                        if not metadata.publisher or "Quartiers-Dokument" in metadata.publisher or "Webquelle" in metadata.publisher:
+                            metadata.publisher = llm_pub
 
-                    metadata.facility_name = metadata.facility_name or _flatten_to_optional_str(llm_json.get("facility_name"))
-                    metadata.address = metadata.address or _flatten_to_optional_str(llm_json.get("address"))
-                    metadata.phone = metadata.phone or _flatten_to_optional_str(llm_json.get("phone"))
-                    metadata.opening_hours = metadata.opening_hours or _flatten_to_optional_str(llm_json.get("opening_hours"))
-                    metadata.public_transit_stop = metadata.public_transit_stop or _flatten_to_optional_str(llm_json.get("public_transit_stop"))
+                raw_valid = _flatten_to_optional_str(llm_json.get("valid_until"))
+                if raw_valid and re.match(r"^20\d{2}-\d{2}-\d{2}$", raw_valid):
+                    try:
+                        parsed_v = date.fromisoformat(raw_valid)
+                        if parsed_v >= date.today():
+                            metadata.valid_until = parsed_v
+                    except ValueError:
+                        pass
 
-                    for kw in llm_json.get("multilingual_keywords") or []:
-                        if isinstance(kw, str) and kw.strip() and kw.strip() not in metadata.multilingual_keywords:
-                            metadata.multilingual_keywords.append(kw.strip())
+                metadata.facility_name = metadata.facility_name or _flatten_to_optional_str(llm_json.get("facility_name"))
+                metadata.address = metadata.address or _flatten_to_optional_str(llm_json.get("address"))
+                metadata.phone = metadata.phone or _flatten_to_optional_str(llm_json.get("phone"))
+                metadata.opening_hours = metadata.opening_hours or _flatten_to_optional_str(llm_json.get("opening_hours"))
+                metadata.public_transit_stop = metadata.public_transit_stop or _flatten_to_optional_str(llm_json.get("public_transit_stop"))
+
+                for kw in llm_json.get("multilingual_keywords") or []:
+                    if isinstance(kw, str) and kw.strip() and kw.strip() not in metadata.multilingual_keywords:
+                        metadata.multilingual_keywords.append(kw.strip())
         except Exception as e:
-            logger.info(f"Ollama-Anreicherung übersprungen (nutze regelbasierte Metadaten): {e}")
+            logger.info(f"LLM-Anreicherung übersprungen (nutze regelbasierte Metadaten): {e}")
         return metadata
 
     def create_semantic_chunks(
